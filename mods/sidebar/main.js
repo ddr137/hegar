@@ -142,15 +142,16 @@ export default class HegarUnifiedSidebar extends View {
     this.foldedSpaces = new Set();
     this.foldedAgents = new Set();
     this.pressed = null;
-    this.over = null;
+    this.dragging = false; // the press has moved far enough to be a drag, not a click
+    this.order = null; // while dragging: the space ids in the order they would land
+    this.ghostY = 0; // where the floating copy of the dragged row sits, from the top of the sidebar
     this.inner = new Map(); // agent address -> its running Claude Code sub-agents
     this.readingInner = false;
     // A press whose release never reached a row (let go outside the window) must not leave one dimmed. Checked every
     // 2 s, and the window is redrawn only when one was let go: nothing else here changes with time.
     cx.timer.every(2000, (cx) => {
       if (this.pressed !== null && Date.now() - (this.pressedAt ?? 0) > 8000) {
-        this.pressed = null;
-        this.over = null;
+        this.endDrag();
         cx.notify();
       }
     });
@@ -448,15 +449,73 @@ export default class HegarUnifiedSidebar extends View {
     ];
   }
 
-  renderSpaceCard(t, s, spaceIndex, spaceAgents, allTerminals, shownAddress, listedMap, allSpaces, cx) {
+  endDrag() {
+    this.pressed = null;
+    this.dragging = false;
+    this.order = null;
+  }
+
+  // The release is watched on the whole window, not on the row it lands on: a row only hears a release that starts
+  // and ends on itself. While a space is dragged the rows shift live (this.order); letting go makes that order real.
+  dropSpace(cx) {
+    const from = this.pressed;
+    const order = this.order;
+    const wasDragging = this.dragging;
+    this.endDrag();
+    if (from !== null) {
+      if (!wasDragging) {
+        run("space.select", { id: from });
+      } else if (order) {
+        const index = order.indexOf(from);
+        const was = (this.spaceList ?? []).findIndex((x) => x.id === from);
+        if (index !== -1 && index !== was) run("space.move", { id: from, index: index + 1 });
+      }
+    }
+    cx.notify();
+  }
+
+  // Floating copy of the row being dragged: it follows the pointer, lifted off the list by a shadow.
+  renderSpaceGhost(t, s) {
+    const colorKey = shared("space.colors")?.[s.id] ?? "ansi4";
+    const fill = colorKey.startsWith("#") ? colorKey : (MARK[colorKey] ?? t[colorKey] ?? "#5b8def");
+    return h_flex()
+      .absolute()
+      .left(6)
+      .right(6)
+      .top(this.ghostY)
+      .h(30)
+      .px(8)
+      .gap(8)
+      .items_center()
+      .rounded(8)
+      .bg(t.raised ?? t.selected)
+      .border(1)
+      .border_color(t.accent)
+      .shadow_2xl()
+      .cursor_grabbing()
+      .child(
+        h_flex()
+          .size(18)
+          .flex_none()
+          .rounded(5)
+          .bg(fill)
+          .items_center()
+          .justify_center()
+          .text_size(10.5)
+          .font_bold()
+          .text_color("#ffffff")
+          .child(([...s.name][0] ?? "?").toUpperCase()),
+      )
+      .child(div().flex_1().truncate().font_semibold().text_size(13).text_color(t.foreground).child(s.name));
+  }
+
+  renderSpaceCard(t, s, spaceAgents, allTerminals, shownAddress, listedMap, allSpaces, cx) {
     const isFolded = this.foldedSpaces.has(s.id);
     const colorKey = shared("space.colors")?.[s.id] ?? "ansi4";
     const avatarFill = colorKey.startsWith("#") ? colorKey : (MARK[colorKey] ?? t[colorKey] ?? "#5b8def");
     const initial = ([...s.name][0] ?? "?").toUpperCase();
 
-    const fromIndex = allSpaces.findIndex((x) => x.id === this.pressed);
-    const isDragged = this.pressed === s.id;
-    const isOver = this.pressed !== null && this.over === s.id && this.pressed !== s.id;
+    const isDragged = this.dragging && this.pressed === s.id;
 
     const hasBlocked = spaceAgents.some((a) => a.status === "blocked");
     const hasWorking = spaceAgents.some((a) => a.status === "working");
@@ -470,45 +529,25 @@ export default class HegarUnifiedSidebar extends View {
       .rounded(8)
       .when(s.active, (el) => el.bg(t.selected))
       .when(!s.active, (el) => el.hover((el) => el.bg(t.hover)))
-      .when(isDragged && this.over !== s.id, (el) => el.opacity(0.5))
-      .when(isOver, (el) =>
-        el.child(
-          div()
-            .absolute()
-            .left(0)
-            .right(0)
-            .h(2)
-            .bg(t.accent)
-            .when(fromIndex < spaceIndex, (line) => line.bottom(0))
-            .when(fromIndex > spaceIndex, (line) => line.top(0)),
-        ),
-      )
-      .when(isDragged, (el) => el.cursor_grabbing())
-      .when(!isDragged, (el) => el.cursor_grab())
-      .on_mouse_down("left", () => {
+      .when(isDragged, (el) => el.opacity(0.35)) // the empty slot the ghost will drop into
+      .when(this.dragging, (el) => el.cursor_grabbing())
+      .when(!this.dragging, (el) => el.cursor_grab())
+      .on_mouse_down("left", (e) => {
         this.pressed = s.id;
         this.pressedAt = Date.now();
-        this.over = s.id;
+        this.dragging = false;
+        this.pressPoint = e.position;
+        this.grabY = e.local_position?.y ?? 15;
       })
+      // Live reposition: the dragged space takes the place of the row the pointer enters (same machine only)
       .on_mouse_move((_e, cx) => {
+        if (!this.dragging || !this.order || this.pressed === s.id) return;
         const source = allSpaces.find((x) => x.id === this.pressed);
-        const over = source && (source.machine ?? null) === (s.machine ?? null) ? s.id : null;
-        if (this.pressed !== null && this.over !== over) {
-          this.over = over;
-          cx.notify();
-        }
-      })
-      .on_mouse_up("left", (_e, cx) => {
-        const from = this.pressed;
-        const over = this.over;
-        this.pressed = null;
-        this.over = null;
-        if (from !== null && over === s.id && from !== s.id) {
-          const index = allSpaces.findIndex((x) => x.id === s.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === s.id) {
-          run("space.select", { id: s.id });
-        }
+        if ((source?.machine ?? null) !== (s.machine ?? null)) return;
+        const at = this.order.indexOf(s.id);
+        if (at === -1) return;
+        this.order = this.order.filter((id) => id !== this.pressed);
+        this.order.splice(at, 0, this.pressed);
         cx.notify();
       })
       .on_mouse_down("right", () => this.openSpaceMenu(s.id))
@@ -615,7 +654,8 @@ export default class HegarUnifiedSidebar extends View {
 
     const items = [header];
 
-    if (isFolded) {
+    // While one is dragged every space shrinks to its row, so they all move by the same step
+    if (isFolded || this.dragging) {
       return items;
     }
 
@@ -661,6 +701,14 @@ export default class HegarUnifiedSidebar extends View {
     const foc = focused();
     const shownAddress = foc?.terminal ?? foc?.agent;
     const listedMap = new Map(ags.map((a) => [a.address, a.status]));
+    this.spaceList = sps;
+    let shown = sps;
+    if (this.dragging && this.order) {
+      const byId = new Map(sps.map((x) => [x.id, x]));
+      const known = this.order.filter((id) => byId.has(id)).map((id) => byId.get(id));
+      shown = [...known, ...sps.filter((x) => !this.order.includes(x.id))];
+    }
+    const ghost = this.dragging ? sps.find((x) => x.id === this.pressed) : null;
 
     const agentsBySpace = new Map();
     for (const s of sps) {
@@ -688,6 +736,27 @@ export default class HegarUnifiedSidebar extends View {
     return v_flex()
       .size_full()
       .bg(t.chrome ?? t.surface)
+      .relative()
+      .on_window_mouse_move((e, cx) => {
+        if (this.pressed === null) return;
+        if (e.pressed_button !== "left") {
+          // let go outside the window: nothing else will say so
+          this.endDrag();
+          cx.notify();
+          return;
+        }
+        if (!this.dragging) {
+          const from = this.pressPoint ?? e.position;
+          if (Math.abs(e.position.y - from.y) < 4 && Math.abs(e.position.x - from.x) < 4) return;
+          this.dragging = true;
+          this.order = (this.spaceList ?? []).map((x) => x.id);
+        }
+        this.ghostY = Math.max(0, e.position.y - (e.bounds?.y ?? 0) - (this.grabY ?? 15));
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (this.pressed !== null) this.dropSpace(cx);
+      })
       // Clean and elegant Spaces Header without cluttered badges
       .child(
         h_flex()
@@ -732,11 +801,10 @@ export default class HegarUnifiedSidebar extends View {
           .overflow_y_scrollbar()
           .mode("always")
           .children(
-            sps.flatMap((s, idx) =>
+            shown.flatMap((s) =>
               this.renderSpaceCard(
                 t,
                 s,
-                idx,
                 agentsBySpace.get(s.id) ?? [],
                 tms,
                 shownAddress,
@@ -768,5 +836,6 @@ export default class HegarUnifiedSidebar extends View {
             ),
           ),
       )
+      .when(Boolean(ghost), (el) => el.child(this.renderSpaceGhost(t, ghost)));
   }
 }
