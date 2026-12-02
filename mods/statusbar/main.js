@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, exec, openOverlay, shared, setShared, checking } from "herdr";
+import { spaces, agents, theme, run, window, keys, exec, openOverlay, shared, setShared, checking, home } from "herdr";
 
 // Time left until `at` (ms since the epoch): "26m", "4h 32m", "6d 18h". Worked out when drawn, so it stays live.
 function timeLeft(at) {
@@ -83,9 +83,10 @@ export default class WorkspaceStatus extends View {
     const stale = now - this.lastAt >= IDLE_MS;
     const due = this.dueAt > 0 && now >= this.dueAt;
     if (!this.busy && (this.forced || (now - this.lastAt >= MIN_GAP_MS && (due || (shown && stale))))) {
+      const asked = this.forced;
       this.forced = false;
       this.dueAt = 0;
-      this.fetchUsage(cx);
+      this.fetchUsage(cx, asked);
       return;
     }
     const minute = Math.floor(now / 60000);
@@ -95,8 +96,55 @@ export default class WorkspaceStatus extends View {
     }
   }
 
+  // One Claude Code account's limits: the default config, or the folder `dir` (under home) that CLAUDE_CONFIG_DIR points at.
+  // No session is saved (every read used to leave one behind: hundreds of them in the home folder's /resume list),
+  // and the person's own hooks and settings are not loaded (`project` only, in an empty folder): a read is cheaper.
+  async readClaude(dir, prev) {
+    const env = dir ? ["env", `CLAUDE_CONFIG_DIR=${home()}/${dir}`] : [];
+    // The category's name is the organisation the account belongs to (only asked until known: it rarely changes)
+    let org = prev?.org ?? null;
+    if (!org || prev?.loggedOut) {
+      try {
+        const a = dir
+          ? await exec("env", [env[1], "claude", "auth", "status"], { cwd: "/tmp" })
+          : await exec("claude", ["auth", "status"], { cwd: "/tmp" });
+        org = JSON.parse(a.stdout)?.orgName ?? org;
+      } catch {
+        // no name yet: the popup falls back to a plain one
+      }
+    }
+    prev = { ...(prev ?? {}), org };
+    const cmd = ["claude", "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--setting-sources", "project"];
+    const args = ["-n", "10", ...env, ...cmd];
+    try {
+      const r = await exec("nice", args, { cwd: "/tmp" });
+      const text = r.code === 0 && r.stdout ? JSON.parse(r.stdout)?.result || "" : "";
+      const sess = /Current session:\s*(\d+)%\s*used(?:[^\n]*?resets\s+([^(\n]+))?/i.exec(text);
+      const week = /Current week[^:\n]*:\s*(\d+)%\s*used(?:[^\n]*?resets\s+([^(\n]+))?/i.exec(text);
+      if (!sess && !week) {
+        // a config with no login gives a cost summary and no limits: say so, unless there are older numbers to keep
+        const had = prev?.sessionPct != null || prev?.weekPct != null;
+        return { ...(prev ?? {}), loggedOut: !had, at: Date.now() };
+      }
+      const mcp = text.split("Top MCP servers:")[1]?.split("\n")[0]?.trim();
+      return {
+        ...(prev ?? {}),
+        loggedOut: false,
+        at: Date.now(),
+        sessionPct: sess ? parseInt(sess[1], 10) : prev?.sessionPct ?? null,
+        sessionResetAt: sess ? parseClaudeResetAt(sess[2]) : prev?.sessionResetAt ?? null,
+        weekPct: week ? parseInt(week[1], 10) : prev?.weekPct ?? null,
+        weekResetAt: week ? parseClaudeResetAt(week[2]) : prev?.weekResetAt ?? null,
+        weekResetText: week?.[2]?.trim() ?? prev?.weekResetText ?? "",
+        topMcp: mcp ?? prev?.topMcp ?? "",
+      };
+    } catch {
+      return prev; // keep the last good numbers
+    }
+  }
+
   // The reading runs as a task of its own (cx.spawn): a callback's cx must not be used after the callback returns.
-  fetchUsage(cx) {
+  fetchUsage(cx, asked = false) {
     this.busy = true;
     setShared("ai.usage.busy", true);
     cx.spawn(async (cx) => {
@@ -125,31 +173,13 @@ export default class WorkspaceStatus extends View {
         // keep the last good numbers
       }
 
-      try {
-        // No session is saved (every read used to leave one behind: hundreds of them in the home folder's /resume list),
-      // and the person's own hooks and settings are not loaded (`project` only, in an empty folder): a read is cheaper.
-      const r = await exec(
-        "nice",
-        ["-n", "10", "claude", "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--setting-sources", "project"],
-        { cwd: "/tmp" },
-      );
-        if (r.code === 0 && r.stdout) {
-          const text = JSON.parse(r.stdout)?.result || "";
-          const sess = /Current session:\s*(\d+)%\s*used(?:[^\n]*?resets\s+([^(\n]+))?/i.exec(text);
-          const week = /Current week[^:\n]*:\s*(\d+)%\s*used(?:[^\n]*?resets\s+([^(\n]+))?/i.exec(text);
-          const mcp = text.split("Top MCP servers:")[1]?.split("\n")[0]?.trim();
-          next.claude = {
-            ...(next.claude ?? {}),
-            sessionPct: sess ? parseInt(sess[1], 10) : next.claude?.sessionPct ?? null,
-            sessionResetAt: sess ? parseClaudeResetAt(sess[2]) : next.claude?.sessionResetAt ?? null,
-            weekPct: week ? parseInt(week[1], 10) : next.claude?.weekPct ?? null,
-            weekResetAt: week ? parseClaudeResetAt(week[2]) : next.claude?.weekResetAt ?? null,
-            weekResetText: week?.[2]?.trim() ?? next.claude?.weekResetText ?? "",
-            topMcp: mcp ?? next.claude?.topMcp ?? "",
-          };
-        }
-      } catch {
-        // keep the last good numbers
+      // Claude Code can be logged in to more than one account (the `claude-work` alias keeps the office one in
+      // ~/.claude-work): each is read on its own and the popup groups them. The status bar shows the first.
+      next.claude = await this.readClaude(null, next.claude);
+      const work = next.claudeWork;
+      // not logged in yet: look again at most every 30 minutes (it costs a process each time), unless Refresh was pressed
+      if (asked || !(work?.loggedOut && Date.now() - (work.at ?? 0) < 1800000)) {
+        next.claudeWork = await this.readClaude(".claude-work", work);
       }
 
       next.at = Date.now();
@@ -242,16 +272,21 @@ export default class WorkspaceStatus extends View {
     const bucket = (w) => gem?.buckets?.find((b) => b.window === w);
     const pctOf = (b) => (b?.remaining == null ? null : Math.round(b.remaining * 100));
 
-    // Claude Telemetry Block
-    const claudeBlock = h_flex()
-      .gap(6)
-      .items_center()
-      .child(image("icons/claude.svg").w(13).h(13).flex_none())
-      .child(metricItem("5h", cl?.sessionPct ?? null, timeLeft(cl?.sessionResetAt), true))
-      .child(metricItem("wk", cl?.weekPct ?? null, timeLeft(cl?.weekResetAt), true));
+    // Claude Telemetry Block: one per account that has limits to show. With two, each is tagged with its organisation.
+    const accounts = [this.usage?.claude, this.usage?.claudeWork].filter((c, i) => i === 0 || (c && !c.loggedOut));
+    const claudeBlock = (c, tag) =>
+      h_flex()
+        .gap(6)
+        .items_center()
+        .child(image("icons/claude.svg").w(13).h(13).flex_none())
+        .when(Boolean(tag), (el) =>
+          el.child(div().max_w(84).truncate().text_size(10.5).font_medium().text_color(t.muted).child(tag)),
+        )
+        .child(metricItem("5h", c?.sessionPct ?? null, timeLeft(c?.sessionResetAt), true))
+        .child(metricItem("wk", c?.weekPct ?? null, timeLeft(c?.weekResetAt), true));
 
     // Vertical Divider
-    const divider = div().w(1).h(11).bg(t.border).mx(3);
+    const divider = () => div().w(1).h(11).bg(t.border).mx(3); // a new one each time: an element sits in the tree once
 
     // Antigravity Telemetry Block
     const agyBlock = h_flex()
@@ -272,10 +307,10 @@ export default class WorkspaceStatus extends View {
       .on_click((_e, cx) => {
         // tall enough for everything, so it never needs to scroll (one more group: 130 px more)
         const groups = this.usage?.agy?.groups?.length ?? 2;
-        openOverlay({ mod: "aiusage", kind: "popup", width: 370, height: 350 + 130 * groups });
+        openOverlay({ mod: "aiusage", kind: "popup", width: 370, height: 350 + 120 + 130 * groups }); // as heightFor in aiusage
       })
-      .child(claudeBlock)
-      .child(divider)
+      .children(accounts.flatMap((c, i) => [...(i > 0 ? [divider()] : []), claudeBlock(c, accounts.length > 1 ? c?.org || "Claude" : null)]))
+      .child(divider())
       .child(agyBlock);
 
     return h_flex()

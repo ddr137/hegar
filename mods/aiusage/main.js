@@ -32,7 +32,7 @@ function getUsageColor(t, pct, isUsage = true) {
 }
 
 // Tall enough for everything, so it never scrolls: the same sum the status bar opens the popup with.
-const heightFor = (groups) => 350 + 130 * groups;
+const heightFor = (groups) => 350 + 120 + 130 * groups; // 120: the second Claude account
 
 export default class AIUsageView extends View {
   init(_props, cx) {
@@ -128,36 +128,48 @@ export default class AIUsageView extends View {
         )
         .child(div().text_size(10.5).text_color(t.dim).truncate().child(right));
 
+    // One Claude Code account: its name, then its two limits.
+    const claudeAccount = (name, c, first, hint) =>
+      v_flex()
+        .gap(6)
+        .when(!first, (el) => el.pt(6).border_t(1).border_color(t.border))
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child(name))
+        .when(c?.loggedOut, (el) =>
+          el.child(div().text_size(10.5).text_color(t.dim).child(hint ?? "No limits to show: not logged in")),
+        )
+        .when(c?.sessionPct != null, (el) =>
+          el.child(
+            meter(
+              "Current session (5h)",
+              `${c.sessionPct}% used`,
+              c.sessionPct,
+              getUsageColor(t, c.sessionPct, true),
+              leftWords(c.sessionResetAt, "Resets"),
+            ),
+          ),
+        )
+        .when(c?.weekPct != null, (el) =>
+          el.child(
+            meter(
+              "Current week (all models)",
+              `${c.weekPct}% used`,
+              c.weekPct,
+              getUsageColor(t, c.weekPct, true),
+              leftWords(c.weekResetAt, "Resets") || (c.weekResetText ? `Resets ${c.weekResetText}` : ""),
+            ),
+          ),
+        )
+        .when(Boolean(c?.topMcp), (el) =>
+          el.child(div().text_size(10.5).text_color(t.dim).truncate().child(`Top MCP servers: ${c.topMcp}`)),
+        )
+        .when(!c, (el) => el.child(div().text_size(11).text_color(t.dim).child("Reading the limits…")));
+
     const claudeSection = v_flex()
       .gap(6)
       .child(sectionHead("icons/claude.svg", "Claude Code", "Claude Code Subscription"))
       .when(Boolean(this.models), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(this.models)))
-      .when(cl?.sessionPct != null, (el) =>
-        el.child(
-          meter(
-            "Current session (5h)",
-            `${cl.sessionPct}% used`,
-            cl.sessionPct,
-            getUsageColor(t, cl.sessionPct, true),
-            leftWords(cl.sessionResetAt, "Resets"),
-          ),
-        ),
-      )
-      .when(cl?.weekPct != null, (el) =>
-        el.child(
-          meter(
-            "Current week (all models)",
-            `${cl.weekPct}% used`,
-            cl.weekPct,
-            getUsageColor(t, cl.weekPct, true),
-            leftWords(cl.weekResetAt, "Resets") || (cl.weekResetText ? `Resets ${cl.weekResetText}` : ""),
-          ),
-        ),
-      )
-      .when(Boolean(cl?.topMcp), (el) =>
-        el.child(div().text_size(10.5).text_color(t.dim).truncate().child(`Top MCP servers: ${cl.topMcp}`)),
-      )
-      .when(!cl, (el) => el.child(div().text_size(11).text_color(t.dim).child("Reading the limits…")));
+      .child(claudeAccount(cl?.org || "Claude", cl, true))
+      .child(claudeAccount(u?.claudeWork?.org || "Second account", u?.claudeWork, false, "Not logged in yet: run claude-work, then /login"));
 
     const order = { "5h": 0, weekly: 1 };
     const groupBlock = (g, i) =>
