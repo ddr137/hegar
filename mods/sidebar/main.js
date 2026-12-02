@@ -601,17 +601,20 @@ export default class HegarUnifiedSidebar extends View {
               .truncate()
               .child(
                 div()
+                  .flex_none()
                   .font_semibold()
                   .text_size(13)
                   .text_color(s.active ? t.foreground : t.muted)
-                  .truncate()
                   .child(s.name),
               )
+              // The branch gives way first: it may shrink to nothing, the space name never does
               .when(Boolean(s.branch), (el) =>
                 el.child(
                   h_flex()
+                    .min_w(0)
                     .gap(3)
                     .items_center()
+                    .truncate()
                     .child(svg("mods/workspace-chrome/branch.svg").size(11).text_color(t.dim))
                     .child(div().text_size(11.5).text_color(t.dim).truncate().child(s.branch)),
                 ),
